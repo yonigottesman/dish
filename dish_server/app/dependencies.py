@@ -6,7 +6,6 @@ import jwt
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.security.utils import get_authorization_scheme_param
-from google.cloud import pubsub, storage
 from google.cloud.firestore import AsyncClient
 from jwt.exceptions import InvalidTokenError
 from starlette.status import HTTP_401_UNAUTHORIZED
@@ -15,35 +14,16 @@ from starlette.status import HTTP_401_UNAUTHORIZED
 # trees) and are NOT used by any user-facing route — only by the background
 # recipe-processing worker. Keep them off the module import path (which is on
 # the cold-start critical path) and reference them only as string type hints.
+# The same applies to pubsub/storage: only the add/upload/image routes and the
+# background worker use them, so they are imported lazily in app.main's warmup.
 if TYPE_CHECKING:
     from google import genai
-    from google.cloud import documentai_v1
+    from google.cloud import documentai_v1, pubsub, storage
 
 from app.config import settings
 from app.crud import get_user
+from app.log import get_logger
 from app.models import User
-
-
-def get_logger() -> logging.Logger:
-    """Dependency to provide a logger instance"""
-    # Configure logging once at the module level
-
-    logger = logging.getLogger("dish_server")
-    logger.setLevel(logging.INFO)
-    if not logger.handlers:
-        # Create console handler
-        handler = logging.StreamHandler()
-        handler.setLevel(logging.INFO)
-
-        # Create formatter
-        formatter = logging.Formatter(
-            "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-        )
-        handler.setFormatter(formatter)
-
-        # Add handler to logger
-        logger.addHandler(handler)
-    return logger
 
 
 def get_firestore_db(request: Request) -> Generator[AsyncClient, None, None]:
@@ -97,8 +77,8 @@ DocumentaiClientDep = Annotated[
 LoggerDep = Annotated[logging.Logger, Depends(get_logger)]
 SessionDep = Annotated[AsyncClient, Depends(get_firestore_db)]
 GenaiClientDep = Annotated["genai.Client", Depends(get_genai_client)]
-StorageClientDep = Annotated[storage.Client, Depends(get_storage_client)]
-PubSubPublisherDep = Annotated[pubsub.PublisherClient, Depends(get_pubsub_publisher)]
+StorageClientDep = Annotated["storage.Client", Depends(get_storage_client)]
+PubSubPublisherDep = Annotated["pubsub.PublisherClient", Depends(get_pubsub_publisher)]
 
 
 class NotAuthenticatedException(Exception):

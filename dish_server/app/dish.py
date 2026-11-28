@@ -2,9 +2,14 @@ import asyncio
 import io
 import logging
 import uuid
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
-from google.cloud import storage
+
+# google.cloud.storage is only needed for type hints here (the client instance is
+# injected); keep its import off the cold-start path.
+if TYPE_CHECKING:
+    from google.cloud import storage
 
 # PIL and pillow_heif are heavy to import and only used by image upload, so they
 # are imported lazily in process_image_bytes() to keep them off the cold-start
@@ -86,14 +91,28 @@ async def enqueue_dish_job(job: PubSubMessage, db, publisher, logger):
     try:
         await asyncio.to_thread(publish_dish_job, job, publisher, logger)
     except Exception as exc:
-        await mark_recipe_failed(db, job.username, job.dish_id, "Could not queue recipe processing. Please try again.")
-        raise HTTPException(status_code=503, detail="Could not queue recipe processing. Please try again.") from exc
+        await mark_recipe_failed(
+            db,
+            job.username,
+            job.dish_id,
+            "Could not queue recipe processing. Please try again.",
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Could not queue recipe processing. Please try again.",
+        ) from exc
 
 
-def publish_dish_job(job_data: PubSubMessage, pubsub_publisher: PubSubPublisherDep, logger: logging.Logger):
+def publish_dish_job(
+    job_data: PubSubMessage,
+    pubsub_publisher: PubSubPublisherDep,
+    logger: logging.Logger,
+):
     logger.info("about to publish job: %s.", job_data.dish_id)
     future = pubsub_publisher.publish(
-        pubsub_publisher.topic_path(settings.GOOGLE_CLOUD_PROJECT, settings.DISH_JOBS_TOPIC_ID),
+        pubsub_publisher.topic_path(
+            settings.GOOGLE_CLOUD_PROJECT, settings.DISH_JOBS_TOPIC_ID
+        ),
         job_data.model_dump_json().encode("utf-8"),
     )
     message_id = future.result(timeout=15)
@@ -144,13 +163,17 @@ def process_image_bytes(image_bytes: bytes) -> bytes:
     return jpeg_buffer.getvalue()
 
 
-def upload_image_to_gcs(image_bytes: bytes, image_id: str, user: User, storage_client: storage.Client):
+def upload_image_to_gcs(
+    image_bytes: bytes, image_id: str, user: User, storage_client: "storage.Client"
+):
     blob_path = f"{user.user_id}/{image_id}"
     blob = storage_client.bucket(settings.GCS_BUCKET_NAME).blob(blob_path)
     blob.upload_from_string(image_bytes, content_type="image/jpeg")
 
 
-def upload_pending_image_to_gcs(image_bytes: bytes, dish_id: str, user: User, storage_client: storage.Client) -> str:
+def upload_pending_image_to_gcs(
+    image_bytes: bytes, dish_id: str, user: User, storage_client: "storage.Client"
+) -> str:
     """Upload image to GCS for async processing, returns GCS path"""
     blob_path = f"{user.user_id}/pending/{dish_id}.jpeg"
     blob = storage_client.bucket(settings.GCS_BUCKET_NAME).blob(blob_path)
@@ -158,7 +181,7 @@ def upload_pending_image_to_gcs(image_bytes: bytes, dish_id: str, user: User, st
     return blob_path
 
 
-def delete_image_from_gcs(image_id: str, user: User, storage_client: storage.Client):
+def delete_image_from_gcs(image_id: str, user: User, storage_client: "storage.Client"):
     blob_path = f"{user.user_id}/{image_id}"
     blob = storage_client.bucket(settings.GCS_BUCKET_NAME).blob(blob_path)
     blob.delete()
@@ -180,7 +203,9 @@ async def add_dish_from_image(
     jpeg_bytes = process_image_bytes(image_bytes)
 
     # Upload to GCS pending location
-    gcs_path = upload_pending_image_to_gcs(jpeg_bytes, dish_id, current_user, storage_client)
+    gcs_path = upload_pending_image_to_gcs(
+        jpeg_bytes, dish_id, current_user, storage_client
+    )
     logger.info("Uploaded pending image to %s", gcs_path)
 
     # Create placeholder in Firestore
@@ -326,7 +351,9 @@ async def add_shared_dish(
         raise HTTPException(status_code=404, detail="Shared recipe not found")
 
     # Get the original recipe
-    original_recipe = await get_recipe_by_username(db, shared_ref.owner_username, dish_id)
+    original_recipe = await get_recipe_by_username(
+        db, shared_ref.owner_username, dish_id
+    )
     if not original_recipe:
         raise HTTPException(status_code=404, detail="Recipe not found")
 

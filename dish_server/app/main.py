@@ -1,238 +1,254 @@
+"""ASGI entrypoint (`uvicorn app.main:app`), structured for fast cold starts.
+
+Cloud Run scales this service to zero, so users wait for a full cold start.
+Most of it is importing large libraries from a cold disk, and then the first
+Firestore RPC on a fresh gRPC channel. Imported normally, those happen one
+after another on uvicorn's event loop. Instead, this module:
+
+1. Reads the files those imports need into the page cache with a pool of
+   threads (many small cold reads in parallel instead of one by one).
+2. Imports the gRPC/google-auth/Firestore stack (and pre-fetches an access
+   token) in one thread while a second thread imports pydantic/FastAPI and the
+   app.
+3. Leaves uvicorn's event loop free during those imports, so as soon as gRPC
+   and credentials are ready it opens the Firestore channel and sends a warm-up
+   probe (app.firestore_db), whose slow first round trip then overlaps with
+   the rest of the imports. The Firestore client later adopts that channel.
+4. Hands everything (lifespan + requests) to the real FastAPI app in
+   app.application once it is loaded. uvicorn only binds the port after the
+   lifespan startup completes, so no request is ever served before that.
+"""
+
 import asyncio
-from contextlib import asynccontextmanager
+import concurrent.futures
+import importlib
+import importlib.util
+import os
+import threading
+import traceback
 
-from fastapi import FastAPI, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
-from google.cloud import firestore, pubsub, storage
-from starlette.middleware.sessions import SessionMiddleware
-
-from app.config import settings
-from app.dependencies import NotAuthenticatedException, get_logger
-from app.dish import router as dish_router
-from app.login import router as login_router
-
-# NOTE: `from google import genai`, the Document AI client, and app.process_dish
-# (which transitively imports genai/documentai/bs4/langdetect/PIL) are
-# deliberately NOT imported at module level. They are heavy to import on a cold
-# disk and are only needed by the background recipe-processing worker, never by
-# the user-facing login/recipe-list path. They are imported lazily inside
-# warm_heavy_clients() so uvicorn can bind the port (and Cloud Run's startup
-# probe can pass) before paying that cost. See lifespan().
-
-# logging.basicConfig(level=logging.INFO)
-
-
-async def warm_firestore(db: firestore.AsyncClient, logger):
-    """Establish the Firestore gRPC channel + auth token during startup.
-
-    On a cold start the first Firestore call pays a one-time ~2-3s cost to fetch
-    credentials and open the channel. Doing a tiny throwaway read here, in the
-    background, moves that cost off the user's first request (the warmed channel
-    and cached credentials are reused by all later calls on the same client).
-    Best-effort: never fail startup if warmup errors.
-    """
-    try:
-        await db.collection("users").limit(1).get()
-        logger.info("Firestore connection warmed")
-    except Exception as e:
-        logger.warning(f"Firestore warmup failed (continuing): {e}")
-
-
-def build_light_clients():
-    """Construct the clients used by user-facing recipe routes (off the loop)."""
-    return {
-        "storage_client": storage.Client(project=settings.GOOGLE_CLOUD_PROJECT),
-        "pubsub_publisher": pubsub.PublisherClient(),
-        "pubsub_subscriber": pubsub.SubscriberClient(),
-    }
-
-
-async def warmup(_app: FastAPI, logger):
-    """Build all Google Cloud clients after the server is already listening.
-
-    Nothing here is on the cold-start critical path: the lifespan returns
-    immediately so uvicorn binds the port and Cloud Run's startup probe passes,
-    then this runs in the background. Routes that need storage/pubsub await
-    `clients_ready` (set as soon as the light clients exist); login and recipe
-    listing only need Firestore, which is ready before the first request.
-
-    The heavy genai + Document AI imports (and app.process_dish, which pulls in
-    bs4/langdetect/PIL) happen here too, so they never delay startup. They are
-    only needed by the background Pub/Sub recipe worker. Best-effort: failures
-    are logged, not fatal.
-    """
-    try:
-        # Light clients first, then unblock any waiting user-facing requests.
-        light_clients = await asyncio.to_thread(build_light_clients)
-        _app.state.storage_client = light_clients["storage_client"]
-        _app.state.pubsub_publisher = light_clients["pubsub_publisher"]
-        _app.state.pubsub_subscriber = light_clients["pubsub_subscriber"]
-        _app.state.clients_ready.set()
-
-        from google import genai
-        from google.api_core.client_options import ClientOptions
-        from google.cloud import documentai_v1
-
-        from app.process_dish import ProcessDishCallback
-
-        # genai's constructor blocks; build it off the event loop.
-        _app.state.genai_client = await asyncio.to_thread(
-            genai.Client, vertexai=True, project="personal-ai-264306", location="global"
-        )
-
-        # Document AI uses an async gRPC client created on the running loop.
-        opts = ClientOptions(
-            api_endpoint=f"{settings.DOCUMENT_AI_LOCATION}-documentai.googleapis.com"
-        )
-        documentai_client = documentai_v1.DocumentProcessorServiceAsyncClient(
-            client_options=opts
-        )
-        _app.state.documentai_client = documentai_client
-        _app.state.documentai_processor_name = documentai_client.processor_path(
-            settings.GOOGLE_CLOUD_PROJECT,
-            settings.DOCUMENT_AI_LOCATION,
-            settings.DOCUMENT_AI_PROCESSOR_ID,
-        )
-
-        _app.state.pubsub_subscription_path = (
-            _app.state.pubsub_subscriber.subscription_path(
-                settings.GOOGLE_CLOUD_PROJECT, settings.DISH_JOBS_SUBSCRIPTION_ID
-            )
-        )
-        callback = ProcessDishCallback(
-            logger=logger,
-            storage_client=_app.state.storage_client,
-            genai_client=_app.state.genai_client,
-            documentai_processor_name=_app.state.documentai_processor_name,
-            documentai_client=_app.state.documentai_client,
-            db=_app.state.db,
-            loop=asyncio.get_running_loop(),
-        )
-        # StreamingPull fails asynchronously (e.g. a deleted subscription).
-        # Observe that failure and reconnect instead of reporting false readiness.
-        while True:
-            try:
-                await asyncio.to_thread(
-                    _app.state.pubsub_subscriber.get_subscription,
-                    request={"subscription": _app.state.pubsub_subscription_path},
-                    timeout=10,
-                )
-                future = _app.state.pubsub_subscriber.subscribe(
-                    _app.state.pubsub_subscription_path,
-                    callback,
-                    flow_control=pubsub.types.FlowControl(max_messages=4),
-                )
-                _app.state.subscribe_future = future
-                _app.state.worker_ready.set()
-                logger.info("Background recipe worker ready")
-                while not future.done():
-                    await asyncio.sleep(1)
-                future.result()
-                raise RuntimeError("Recipe subscriber stopped unexpectedly")
-            except Exception:
-                _app.state.worker_ready.clear()
-                logger.exception(
-                    "Recipe subscriber unavailable; retrying in 10 seconds"
-                )
-                await asyncio.sleep(10)
-    except Exception as e:
-        logger.exception(f"Background warmup failed: {e}")
-
-
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    logger = get_logger()
-    _app.state.db = firestore.AsyncClient(
-        project=settings.GOOGLE_CLOUD_PROJECT, database="dishdbeu"
-    )
-    # Gate for routes needing storage/pubsub; set once the light clients exist.
-    _app.state.clients_ready = asyncio.Event()
-    _app.state.worker_ready = asyncio.Event()
-
-    # Everything heavy runs in the background so the lifespan returns immediately
-    # and uvicorn binds the port (passing Cloud Run's startup probe) right away.
-    warm_task = asyncio.create_task(warm_firestore(_app.state.db, logger))
-    warmup_task = asyncio.create_task(warmup(_app, logger))
-
-    yield
-
-    # Shutdown: stop background tasks and the subscriber.
-    warm_task.cancel()
-    warmup_task.cancel()
-    future = getattr(_app.state, "subscribe_future", None)
-    if future:
-        future.cancel()
-
-
-app = FastAPI(lifespan=lifespan)
-
-app.include_router(login_router)
-app.include_router(dish_router)
-
-
-@app.get("/robots.txt", include_in_schema=False, response_class=PlainTextResponse)
-async def robots_txt():
-    # API only: keep well-behaved crawlers from waking the scale-to-zero instance.
-    return "User-agent: *\nDisallow: /\n"
-
-
-# Add CORS middleware to allow all requests
-development_origins = [
-    "http://localhost:3000",  # React/Next.js dev server default
-    "http://localhost:3001",  # Alternative React port
-    "http://localhost:5173",  # Vite dev server default
-    "http://127.0.0.1:3000",  # Alternative localhost format
-    "http://127.0.0.1:3001",  # Alternative localhost format
-    "http://127.0.0.1:5173",  # Alternative localhost format
-    "https://localhost:3000",  # HTTPS versions
-    "https://localhost:3001",
-    "https://localhost:5173",
-]
-
-production_origins = [
-    "http://localhost:3000",  # Allow local frontend to connect to prod backend for development
-    "https://localhost:3000",
-    # Production frontend URLs
-    "https://dish-web-941271455567.europe-west1.run.app",
-    "http://dish.yonigo.co",
-    "https://dish.yonigo.co",
-    # QA frontend URLs
-    "https://dish-web-qa-wkokxyye6a-ew.a.run.app",
-]
-
-# Choose origins based on environment
-allowed_origins = production_origins if settings.IS_PRODUCTION else development_origins
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-    # Remove the allow_origin_regex to avoid security issues
+# Files on the startup path (relative to the stdlib or site-packages
+# directory; directories are read recursively). Cold imports are dominated by
+# many small, serial disk reads; reading these concurrently up front makes the
+# imports below mostly hit the page cache. Purely an optimization: missing or
+# stale entries just mean less benefit. Derived from sys.modules after startup.
+_PREFETCH_STDLIB = (
+    "lib-dynload",
+    "email",
+    "http",
+    "importlib",
+    "urllib",
+    "html",
+    "zoneinfo",
+    "argparse.py",
+    "colorsys.py",
+    "csv.py",
+    "decimal.py",
+    "fractions.py",
+    "getpass.py",
+    "hashlib.py",
+    "hmac.py",
+    "mimetypes.py",
+    "netrc.py",
+    "numbers.py",
+    "pkgutil.py",
+    "secrets.py",
+    "stringprep.py",
+    "uuid.py",
+    "zipfile.py",
 )
+_PREFETCH_SITE_PACKAGES = (
+    "grpc",
+    "google/_upb",
+    "google/protobuf",
+    "google/api_core",
+    "google/auth",
+    "google/oauth2",
+    "google/rpc",
+    "google/longrunning",
+    "google/cloud/firestore",
+    "google/cloud/firestore_v1",
+    "grpc_status",
+    "proto",
+    "pyasn1",
+    "rsa",
+    "cachetools",
+    "requests",
+    "urllib3",
+    "charset_normalizer",
+    "idna",
+    "certifi",
+    "pydantic_core",
+    "pydantic",
+    "pydantic_settings",
+    "typing_inspection",
+    "annotated_types",
+    "fastapi",
+    "starlette",
+    "jwt",
+    "itsdangerous",
+    "email_validator",
+    "dotenv",
+    "python_multipart",
+)
+_PREFETCH_SKIP_DIRS = {"v1", "tests", "testing", "bundle", "firestore_admin_v1"}
 
 
-# # Add middleware to log all requests
-# @app.middleware("http")
-# async def log_requests(request: Request, call_next):
-#     # logger.info(f"Request: {request.method} {request.url}")
-#     # logger.info(f"Headers: {dict(request.headers)}")
-#     response = await call_next(request)
-#     # logger.info(f"Response status: {response.status_code}")
-#     return response
+def _read_file(path):
+    try:
+        with open(path, "rb", buffering=0) as f:
+            while f.read(1 << 20):
+                pass
+    except OSError:
+        pass
 
 
-app.add_middleware(SessionMiddleware, secret_key=settings.SECRET_KEY)
+def _prefetch_path(path):
+    if path.endswith(".py"):
+        _read_file(importlib.util.cache_from_source(path))
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if d not in _PREFETCH_SKIP_DIRS]
+        for name in filenames:
+            if name.endswith((".pyc", ".so")):
+                _read_file(os.path.join(dirpath, name))
 
 
-def exc_handler(request, exc):
-    # Return error response instead of redirect
-    return JSONResponse(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        content={"status": "error", "detail": "Authentication required"},
-    )
+def _prefetch():
+    try:
+        stdlib = os.path.dirname(os.__file__)
+        site_packages = os.path.dirname(
+            os.path.dirname(importlib.util.find_spec("uvicorn").origin)
+        )
+        pool = concurrent.futures.ThreadPoolExecutor(16, "prefetch")
+        for rel in _PREFETCH_STDLIB:  # first: needed first (see below)
+            pool.submit(_prefetch_path, os.path.join(stdlib, rel))
+        for rel in _PREFETCH_SITE_PACKAGES:
+            pool.submit(_prefetch_path, os.path.join(site_packages, rel))
+        pool.shutdown(wait=False)
+    except Exception:
+        pass
 
 
-app.add_exception_handler(NotAuthenticatedException, exc_handler)
+_prefetch()
+
+# Modules that BOTH import threads below would load. Import them here first so
+# the threads load disjoint module sets: two threads importing the same
+# not-yet-loaded modules in different orders can deadlock on import locks.
+# (Found by diffing sys.modules for each thread's imports; mostly stdlib.)
+_SHARED_MODULES = (
+    "csv",
+    "email.parser",
+    "hashlib",
+    "hmac",
+    "http.client",
+    "http.cookies",
+    "idna",
+    "importlib.metadata",
+    "importlib.resources",
+    "importlib.util",
+    "mimetypes",
+    "numbers",
+    "unicodedata",
+    "urllib.request",
+    "zipfile",
+)
+for _name in _SHARED_MODULES:
+    importlib.import_module(_name)
+
+
+def _in_thread(fn) -> concurrent.futures.Future:
+    future = concurrent.futures.Future()
+
+    def run():
+        try:
+            future.set_result(fn())
+        except BaseException as e:
+            future.set_exception(e)
+
+    threading.Thread(target=run, name=f"import-{fn.__name__}", daemon=True).start()
+    return future
+
+
+# Milestones published by the import threads for the lifespan to await.
+_credentials_loaded = concurrent.futures.Future()  # value: credentials or None
+_config_loaded = concurrent.futures.Future()
+
+
+def _load_firestore():
+    try:
+        # Enough to open a gRPC channel (see firestore_db.open_channel).
+        import google.api_core.grpc_helpers_async
+        import google.auth.transport.grpc
+
+        from app import firestore_db
+
+        _credentials_loaded.set_result(firestore_db.load_credentials())
+    except BaseException as e:
+        _credentials_loaded.set_exception(e)
+        raise
+    # The slow part, done while the probe RPC is in flight. Also pre-import
+    # the modules the client would otherwise import lazily on first use.
+    import google.cloud.firestore
+    import google.cloud.firestore_v1.services.firestore.async_client
+    import google.cloud.firestore_v1.services.firestore.transports.grpc_asyncio  # noqa: F401
+
+
+def _load_app():
+    try:
+        import pydantic_settings  # noqa: F401
+
+        import app.config
+    except BaseException as e:
+        _config_loaded.set_exception(e)
+        raise
+    _config_loaded.set_result(None)
+    import fastapi
+    import fastapi.security  # noqa: F401
+
+    # The app's own modules import google.cloud.firestore too; wait for the
+    # other thread to finish loading it rather than importing it concurrently.
+    _firestore_loaded.exception()
+    from app.application import app
+
+    return app
+
+
+_firestore_loaded = _in_thread(_load_firestore)
+_app_loaded = _in_thread(_load_app)
+
+_app = None
+
+
+async def _start_firestore():
+    credentials = await asyncio.wrap_future(_credentials_loaded)
+    await asyncio.wrap_future(_config_loaded)
+    # Both already imported by the threads above.
+    from app import firestore_db
+    from app.config import settings
+
+    if credentials is not None:
+        firestore_db.open_channel(credentials, settings.GOOGLE_CLOUD_PROJECT)
+    await asyncio.wrap_future(_firestore_loaded)
+    firestore_db.start(credentials)
+
+
+async def app(scope, receive, send):
+    global _app
+    if _app is None:
+        try:
+            if scope["type"] == "lifespan":
+                await _start_firestore()
+            _app = await asyncio.wrap_future(_app_loaded)
+        except Exception:
+            if scope["type"] != "lifespan":
+                raise
+            # uvicorn's default lifespan="auto" would just log a lifespan error
+            # and serve anyway; report startup failure so the process exits, as
+            # an import error at module level would have.
+            await receive()  # lifespan.startup
+            await send(
+                {"type": "lifespan.startup.failed", "message": traceback.format_exc()}
+            )
+            return
+    await _app(scope, receive, send)

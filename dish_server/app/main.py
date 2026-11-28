@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from google.cloud import firestore, pubsub, storage
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -169,6 +169,12 @@ app = FastAPI(lifespan=lifespan)
 
 app.include_router(login_router)
 app.include_router(dish_router)
+
+
+@app.get("/robots.txt", include_in_schema=False, response_class=PlainTextResponse)
+async def robots_txt():
+    # API only: keep well-behaved crawlers from waking the scale-to-zero instance.
+    return "User-agent: *\nDisallow: /\n"
 
 
 # Add CORS middleware to allow all requests

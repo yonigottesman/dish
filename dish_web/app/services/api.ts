@@ -53,12 +53,12 @@ export class ApiService {
   /**
    * Default fetch options to include credentials for all requests
    */
+  // No custom headers on purpose: none of these calls send a JSON body, and a
+  // Content-Type: application/json header would force a CORS preflight
+  // (an extra round trip) before every GET/POST.
   private static defaultOptions: RequestInit = {
     mode: 'cors',
     credentials: 'include', // Include cookies in all requests
-    headers: {
-      'Content-Type': 'application/json',
-    },
   };
 
   /**
@@ -452,9 +452,6 @@ export class ApiService {
       const response = await fetch(url, {
         method: 'GET',
         mode: 'cors',
-        headers: {
-          'Content-Type': 'application/json',
-        },
       });
 
       if (!response.ok) {

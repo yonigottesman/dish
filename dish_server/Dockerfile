@@ -31,7 +31,11 @@ COPY --from=builder /root/app app
 # Precompile it once at build time as well.
 RUN python -m compileall -q -j0 --invalidation-mode unchecked-hash /usr/local/lib/python3.11
 
+# List the exact .pyc/.so files loaded at startup; app.prefetch reads them into
+# the page cache in parallel at process start (cold imports are I/O bound).
+RUN .venv/bin/python -m app.prefetch --write
+
 EXPOSE 8080
-# Run uvicorn straight from the venv: no `uv run` env re-check, no FastAPI CLI
-# discovery/typer/rich imports; just import app.main and bind the port.
-CMD ["/root/.venv/bin/uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+# app.serve starts the prefetch, then runs uvicorn in-process (no `uv run`
+# env re-check, no FastAPI CLI discovery/typer/rich imports).
+CMD ["/root/.venv/bin/python", "-m", "app.serve"]

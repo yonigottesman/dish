@@ -134,7 +134,11 @@ docker rm -f dish_backend dish_frontend    # stop and clean up
 ## Architecture
 
 ### Backend Structure
-- `app/main.py` - FastAPI application with Google Cloud clients (Firestore, Document AI, GenAI, Storage)
+- `app/serve.py` - Process entrypoint (`python -m app.serve`); starts the cold-start file prefetch, then uvicorn
+- `app/prefetch.py` - Reads startup `.pyc`/`.so` files into the page cache in parallel (manifest built in the Dockerfile)
+- `app/main.py` - Thin ASGI entrypoint: imports the app on a background thread while warming Firestore
+- `app/application.py` - FastAPI application, lifespan and Google Cloud clients (Document AI, GenAI, Storage, Pub/Sub)
+- `app/firestore_db.py` - Shared Firestore client and its early connection warm-up
 - `app/dish.py` - Recipe management endpoints
 - `app/login.py` - Authentication with Google OAuth
 - `app/models.py` - Pydantic models for data validation

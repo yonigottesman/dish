@@ -42,6 +42,10 @@ router = APIRouter(
     tags=["dish"],
 )
 
+# Image ids are unique per upload and their bytes never change, so browsers can
+# keep them: repeat views need no request at all (and no cold-start wait).
+IMAGE_CACHE_HEADERS = {"Cache-Control": "private, max-age=31536000, immutable"}
+
 _heif_registered = False
 
 
@@ -233,7 +237,11 @@ async def get_image(
 ):
     blob_path = f"{user.user_id}/{image_id}"
     blob = storage_client.bucket(settings.GCS_BUCKET_NAME).blob(blob_path)
-    return Response(content=blob.download_as_bytes(), media_type="image/jpeg")
+    # The download is blocking; keep it off the event loop.
+    content = await asyncio.to_thread(blob.download_as_bytes)
+    return Response(
+        content=content, media_type="image/jpeg", headers=IMAGE_CACHE_HEADERS
+    )
 
 
 @router.put("/delete/{dish_id}")
@@ -425,6 +433,9 @@ async def get_shared_image(
     blob_path = f"{owner.user_id}/{image_id}"
     blob = storage_client.bucket(settings.GCS_BUCKET_NAME).blob(blob_path)
     try:
-        return Response(content=blob.download_as_bytes(), media_type="image/jpeg")
+        content = await asyncio.to_thread(blob.download_as_bytes)
+        return Response(
+            content=content, media_type="image/jpeg", headers=IMAGE_CACHE_HEADERS
+        )
     except Exception:
         raise HTTPException(status_code=404, detail="Image not found")

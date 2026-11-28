@@ -18,6 +18,13 @@ declare global {
 // second attempt. initialize()/renderButton() are idempotent and re-run safely.
 let oneTapPrompted = false;
 
+// Where to go after sign-in: a same-origin relative path from ?next=, else home.
+function postLoginPath(): string {
+  if (typeof window === 'undefined') return '/';
+  const next = new URLSearchParams(window.location.search).get('next');
+  return next && next.startsWith('/') && !next.startsWith('//') ? next : '/';
+}
+
 function SearchParamsHandler({ setError }: { setError: (error: string) => void }) {
   const searchParams = useSearchParams();
 
@@ -131,7 +138,7 @@ function LoginPageContent() {
         }
         // Full navigation so the authenticated cookie is in place for the
         // first request on the home page.
-        window.location.href = '/';
+        window.location.href = postLoginPath();
         return;
       }
 
@@ -170,7 +177,7 @@ function LoginPageContent() {
             full_name: data.user.full_name,
           });
         }
-        window.location.href = '/';
+        window.location.href = postLoginPath();
       } else {
         try {
           const errorData = await response.json();
@@ -201,6 +208,8 @@ function LoginPageContent() {
 
       if (!result.success) {
         setError(result.error || 'Signup failed');
+      } else {
+        window.location.href = postLoginPath();
       }
     } catch {
       setError('Network error. Please try again.');

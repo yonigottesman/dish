@@ -5,8 +5,6 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
-from google.auth.transport import requests as google_requests
-from google.oauth2 import id_token
 
 from app.config import settings
 from app.crud import authenticate_user, get_user, insert_user
@@ -48,13 +46,19 @@ async def login_for_access_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(data=_identity_claims(user), expires_delta=access_token_expires)
+    access_token = create_access_token(
+        data=_identity_claims(user), expires_delta=access_token_expires
+    )
 
     # Create a response with both token and user info
     response_data = {
         "access_token": access_token,
         "token_type": "bearer",
-        "user": {"username": user.username, "email": user.email, "full_name": user.full_name},
+        "user": {
+            "username": user.username,
+            "email": user.email,
+            "full_name": user.full_name,
+        },
     }
 
     # Set the token in a cookie for browser clients
@@ -69,7 +73,9 @@ async def login_for_access_token(
         max_age=cookie_max_age,
         httponly=True,
         secure=settings.IS_PRODUCTION,  # Use secure cookies in production (HTTPS)
-        samesite="none" if settings.IS_PRODUCTION else "lax",  # Allow cross-origin in production
+        samesite="none"
+        if settings.IS_PRODUCTION
+        else "lax",  # Allow cross-origin in production
         domain=None,  # Let browser determine domain
     )
 
@@ -81,7 +87,10 @@ async def login_for_access_token(
 async def signup(user_data: UserCreateRequest, db: SessionDep, logger: LoggerDep):
     # Check if username already exists
     if await get_user(db, user_data.username):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Username already registered")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Username already registered",
+        )
 
     # Create new user entry with hashed password
     hashed_password = get_password_hash(user_data.password)
@@ -95,17 +104,26 @@ async def signup(user_data: UserCreateRequest, db: SessionDep, logger: LoggerDep
     )
     result = await insert_user(db, user)
     if not result:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Username already registered")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Username already registered",
+        )
 
     # Create access token for the new user
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(data=_identity_claims(user), expires_delta=access_token_expires)
+    access_token = create_access_token(
+        data=_identity_claims(user), expires_delta=access_token_expires
+    )
 
     # Create a response object with token and user info
     response_data = {
         "access_token": access_token,
         "token_type": "bearer",
-        "user": {"username": user_data.username, "email": user_data.email, "full_name": user_data.full_name},
+        "user": {
+            "username": user_data.username,
+            "email": user_data.email,
+            "full_name": user_data.full_name,
+        },
     }
 
     # Set the token in a cookie for browser clients
@@ -120,7 +138,9 @@ async def signup(user_data: UserCreateRequest, db: SessionDep, logger: LoggerDep
         max_age=cookie_max_age,
         httponly=True,
         secure=settings.IS_PRODUCTION,  # Use secure cookies in production (HTTPS)
-        samesite="none" if settings.IS_PRODUCTION else "lax",  # Allow cross-origin in production
+        samesite="none"
+        if settings.IS_PRODUCTION
+        else "lax",  # Allow cross-origin in production
         domain=None,  # Let browser determine domain
     )
 
@@ -129,12 +149,20 @@ async def signup(user_data: UserCreateRequest, db: SessionDep, logger: LoggerDep
 
 
 @router.post("/auth/google")
-async def google_auth(token_request: GoogleTokenRequest, db: SessionDep, logger: LoggerDep):
+async def google_auth(
+    token_request: GoogleTokenRequest, db: SessionDep, logger: LoggerDep
+):
     """Verify Google ID token and authenticate user"""
+    # Imported lazily: only Google sign-in needs these (keeps them off cold start).
+    from google.auth.transport import requests as google_requests
+    from google.oauth2 import id_token
+
     try:
         # Verify the Google ID token
         idinfo = id_token.verify_oauth2_token(
-            token_request.credential, google_requests.Request(), settings.GOOGLE_CLIENT_ID
+            token_request.credential,
+            google_requests.Request(),
+            settings.GOOGLE_CLIENT_ID,
         )
 
         # Verify the issuer
@@ -169,7 +197,9 @@ async def google_auth(token_request: GoogleTokenRequest, db: SessionDep, logger:
 
         # Create access token
         access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-        access_token = create_access_token(data=_identity_claims(user), expires_delta=access_token_expires)
+        access_token = create_access_token(
+            data=_identity_claims(user), expires_delta=access_token_expires
+        )
 
         # Create response
         response_data = {
@@ -189,7 +219,9 @@ async def google_auth(token_request: GoogleTokenRequest, db: SessionDep, logger:
             max_age=cookie_max_age,
             httponly=True,
             secure=settings.IS_PRODUCTION,  # Use secure cookies in production (HTTPS)
-            samesite="none" if settings.IS_PRODUCTION else "lax",  # Allow cross-origin in production
+            samesite="none"
+            if settings.IS_PRODUCTION
+            else "lax",  # Allow cross-origin in production
             domain=None,  # Let browser determine domain
         )
 
@@ -215,7 +247,11 @@ async def index(current_user: CurrentUser):
     # Return user information as JSON instead of templating
     return {
         "status": "authenticated",
-        "user": {"username": current_user.username, "email": current_user.email, "full_name": current_user.full_name},
+        "user": {
+            "username": current_user.username,
+            "email": current_user.email,
+            "full_name": current_user.full_name,
+        },
     }
 
 
@@ -250,5 +286,7 @@ async def logout(logger: LoggerDep):
         # Also try deleting with minimal attributes (for backward compatibility)
         json_response.delete_cookie(key=cookie_name)
 
-    logger.info("User logged out, all auth cookies deleted with multiple attribute combinations")
+    logger.info(
+        "User logged out, all auth cookies deleted with multiple attribute combinations"
+    )
     return json_response

@@ -3,6 +3,7 @@ import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { AuthProvider } from './context/auth-context';
 import Script from 'next/script';
+import { API_CONFIG } from './config/api';
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -27,6 +28,14 @@ export default function RootLayout({
   return (
     <html lang="en" data-theme="light" style={{colorScheme: 'light'}}>
       <head>
+        {/* Wake the (scale-to-zero) backend as early as possible, before React hydrates */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `try{fetch(${JSON.stringify(API_CONFIG.BASE_URL + '/robots.txt')},{mode:'no-cors',credentials:'omit',cache:'no-store'}).catch(function(){})}catch(e){}`,
+          }}
+        />
+        <link rel="preconnect" href={API_CONFIG.BASE_URL} crossOrigin="anonymous" />
+        <link rel="preconnect" href={API_CONFIG.BASE_URL} />
         <Script src="https://accounts.google.com/gsi/client" strategy="beforeInteractive" />
       </head>
       <body

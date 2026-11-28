@@ -2,10 +2,32 @@
 
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { ApiService, Recipe } from '../../services/api';
 import ProtectedRoute from '../../components/protected-route';
 import Navbar from '../../components/navbar';
+import { getCachedRecipe } from '../../utils/recipeCache';
+
+function RecipeImage({ src, alt }: { src: string; alt: string }) {
+  const [loaded, setLoaded] = useState(false);
+  return (
+    // Reserve space and show a neutral placeholder so text is laid out first and the page doesn't jump
+    <div style={{ background: 'var(--surface-muted)', minHeight: loaded ? undefined : '180px' }}>
+      <img
+        src={src}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        onLoad={() => setLoaded(true)}
+        onError={() => setLoaded(true)}
+        style={{
+          display: 'block', maxWidth: '100%', height: 'auto', cursor: 'pointer',
+          opacity: loaded ? 1 : 0, transition: 'opacity .2s ease',
+        }}
+      />
+    </div>
+  );
+}
 
 function RecipeImages({ imageIds, isEditing, onDeleteImage }: {
   imageIds: string[];
@@ -39,11 +61,7 @@ function RecipeImages({ imageIds, isEditing, onDeleteImage }: {
             rel="noopener noreferrer"
             style={{ display: 'block' }}
           >
-            <img
-              src={ApiService.getImageUrl(imageId)}
-              alt={`Recipe image ${index + 1}`}
-              style={{ display: 'block', maxWidth: '100%', height: 'auto', cursor: 'pointer' }}
-            />
+            <RecipeImage src={ApiService.getImageUrl(imageId)} alt={`Recipe image ${index + 1}`} />
           </a>
           {isEditing && onDeleteImage && (
             <button
@@ -82,6 +100,9 @@ export default function RecipePage() {
   const [copied, setCopied] = useState(false);
   const [newImages, setNewImages] = useState<File[]>([]);
   const [newImagePreviews, setNewImagePreviews] = useState<string[]>([]);
+
+  const isEditingRef = useRef(false);
+  useEffect(() => { isEditingRef.current = isEditing; }, [isEditing]);
 
   const toggleIngredient = (index: number) => {
     const newChecked = new Set(checkedIngredients);
@@ -227,20 +248,38 @@ export default function RecipePage() {
   };
 
   useEffect(() => {
-    const fetchRecipe = async () => {
+    if (!recipeId) return;
+    let cancelled = false;
+
+    // Show the cached recipe instantly (read in an effect so SSR markup matches), then revalidate.
+    const cached = getCachedRecipe(recipeId);
+    if (cached) {
+      setRecipe(cached);
+      setError(null);
+      setLoading(false);
+    } else {
+      setRecipe(null);
+      setLoading(true);
+    }
+
+    (async () => {
       try {
-        setLoading(true);
-        const fetchedRecipe = await ApiService.getRecipeById(recipeId);
-        setRecipe(fetchedRecipe);
+        const fetched = await ApiService.getRecipeById(recipeId);
+        if (cancelled) return;
+        // Never clobber an in-progress edit; the cache is already updated by ApiService.
+        if (!isEditingRef.current) {
+          setRecipe(prev => (JSON.stringify(prev) === JSON.stringify(fetched) ? prev : fetched));
+        }
         setError(null);
       } catch (err) {
         console.error('Failed to fetch recipe:', err);
-        setError('Failed to load recipe.');
+        // Keep showing the cached copy if we have one
+        if (!cancelled && !cached) setError('Failed to load recipe.');
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
-    };
-    if (recipeId) fetchRecipe();
+    })();
+    return () => { cancelled = true; };
   }, [recipeId]);
 
   const backLink = (

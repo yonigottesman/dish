@@ -1,10 +1,11 @@
 'use client';
 
 import Link from 'next/link';
-import { useState, useEffect, useCallback, useMemo, memo } from 'react';
+import { useState, useEffect, useCallback, useMemo, memo, useRef } from 'react';
 import { ApiService, RecipeMetadata } from './services/api';
 import ProtectedRoute from './components/protected-route';
 import Navbar from './components/navbar';
+import { getCachedList, hasCachedRecipe, pruneRecipes, patchListFromRecipe } from './utils/recipeCache';
 
 function relativeDate(iso?: string): string {
   if (!iso) return '';
@@ -219,6 +220,7 @@ function RecipeRowSkeleton() {
 export default function Home() {
   const [recipes, setRecipes] = useState<RecipeMetadata[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [activeTab, setActiveTab] = useState<'text' | 'link' | 'image'>('text');
   const [linkInput, setLinkInput] = useState('');
@@ -236,21 +238,72 @@ export default function Home() {
     });
   }, [recipes]);
 
+  const [fresh, setFresh] = useState(false);
+  const hasDataRef = useRef(false);
+  useEffect(() => { hasDataRef.current = recipes.length > 0; }, [recipes]);
+
+  // Fetch the list from the server; the cached list (if any) stays on screen meanwhile.
   const fetchRecipes = useCallback(async () => {
     try {
-      setLoading(true);
       const fetchedRecipes = await ApiService.getAllRecipes();
       setRecipes(fetchedRecipes);
+      hasDataRef.current = fetchedRecipes.length > 0;
+      setLoadError(false);
+      setFresh(true);
+      pruneRecipes(new Set(fetchedRecipes.map(r => r.dish_id)));
+      return fetchedRecipes;
     } catch (err) {
       console.error('Failed to fetch recipes:', err);
+      // Keep showing whatever we have (cache); error UI only if there is nothing
+      if (!hasDataRef.current) setLoadError(true);
+      return null;
     } finally {
       setLoading(false);
     }
   }, []);
 
+  // Render the cached list immediately (in an effect, so SSR/hydration markup matches),
+  // then revalidate in the background.
   useEffect(() => {
+    const cached = getCachedList();
+    if (cached) {
+      hasDataRef.current = cached.length > 0;
+      setRecipes(cached);
+      setLoading(false);
+    }
     fetchRecipes();
   }, [fetchRecipes]);
+
+  // Low-priority background prefetch of full recipes so opening one is instant
+  const prefetchKey = useMemo(
+    () => recipes.filter(r => r.status !== 'processing').map(r => r.dish_id).join(','),
+    [recipes]
+  );
+  useEffect(() => {
+    // Only prefetch once the list is known to be fresh from the server
+    if (!fresh || !prefetchKey) return;
+    let cancelled = false;
+    const queue = prefetchKey.split(',').filter(id => !hasCachedRecipe(id));
+    if (queue.length === 0) return;
+    const worker = async () => {
+      while (!cancelled) {
+        const id = queue.shift();
+        if (!id) return;
+        try { await ApiService.getRecipeById(id); } catch { /* best effort */ }
+      }
+    };
+    const run = () => { if (!cancelled) { worker(); worker(); } };
+    const w = window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (h: number) => void };
+    let handle: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (w.requestIdleCallback) handle = w.requestIdleCallback(run, { timeout: 4000 });
+    else timer = setTimeout(run, 1500);
+    return () => {
+      cancelled = true;
+      if (handle !== undefined && w.cancelIdleCallback) w.cancelIdleCallback(handle);
+      if (timer) clearTimeout(timer);
+    };
+  }, [fresh, prefetchKey]);
 
   // Poll processing dishes
   useEffect(() => {
@@ -264,6 +317,7 @@ export default function Home() {
             try {
               const updatedDish = await ApiService.getRecipeById(dish.dish_id);
               if (updatedDish && updatedDish.status !== 'processing') {
+                patchListFromRecipe(updatedDish);
                 return {
                   dish_id: updatedDish.dish_id,
                   title: updatedDish.title,
@@ -379,6 +433,15 @@ export default function Home() {
           {loading ? (
             <div className="card" style={{ overflow: 'hidden' }}>
               {Array.from({ length: 6 }).map((_, i) => <RecipeRowSkeleton key={i} />)}
+            </div>
+          ) : sortedRecipes.length === 0 && loadError ? (
+            <div className="card fade-up" style={{ padding: '56px 24px', textAlign: 'center' }}>
+              <div style={{ fontSize: '40px', marginBottom: '12px' }}>📡</div>
+              <h2 style={{ fontSize: '17px', fontWeight: 600, margin: '0 0 6px' }}>Couldn&apos;t load recipes</h2>
+              <p className="muted" style={{ fontSize: '14px', margin: '0 0 20px' }}>
+                Check your connection and try again.
+              </p>
+              <button onClick={() => { setLoading(true); fetchRecipes(); }} className="btn btn-accent">Retry</button>
             </div>
           ) : sortedRecipes.length === 0 ? (
             <div className="card fade-up" style={{ padding: '56px 24px', textAlign: 'center' }}>

@@ -1,5 +1,9 @@
 import { API_CONFIG, buildApiUrl } from '../config/api';
 import { storeUser } from '../utils/authStorage';
+import {
+  setCachedList, setCachedRecipe, removeCachedRecipe, removeRecipeEverywhere,
+  patchListFromRecipe, invalidateList,
+} from '../utils/recipeCache';
 
 // Recipe interface to match the backend data structure
 export interface Recipe {
@@ -84,6 +88,7 @@ export class ApiService {
 
       const recipes: RecipeMetadata[] = await response.json();
       console.log(`Successfully fetched ${recipes.length} recipes`); // Debug log
+      setCachedList(recipes);
       return recipes;
     } catch (error) {
       console.error('Error fetching all recipes:', error);
@@ -115,6 +120,7 @@ export class ApiService {
           throw new Error('Authentication required');
         }
         if (response.status === 404) {
+          removeCachedRecipe(id);
           return null; // Recipe not found
         }
         throw new Error(`HTTP error! status: ${response.status}`);
@@ -122,6 +128,7 @@ export class ApiService {
 
       const recipe: Recipe = await response.json();
       console.log(`Successfully fetched recipe:`, recipe); // Debug log
+      if (recipe.status !== 'processing') setCachedRecipe(recipe);
       return recipe;
     } catch (error) {
       console.error(`Error fetching recipe with ID ${id}:`, error);
@@ -157,6 +164,7 @@ export class ApiService {
 
       const recipe: Recipe = await response.json();
       console.log(`Successfully added recipe from link:`, recipe); // Debug log
+      invalidateList();
       return recipe;
     } catch (error) {
       console.error(`Error adding dish from link ${link}:`, error);
@@ -192,6 +200,7 @@ export class ApiService {
 
       const recipe: Recipe = await response.json();
       console.log(`Successfully added recipe from text:`, recipe); // Debug log
+      invalidateList();
       return recipe;
     } catch (error) {
       console.error(`Error adding dish from text:`, error);
@@ -234,6 +243,7 @@ export class ApiService {
 
       const recipe: Recipe = await response.json();
       console.log(`Successfully added recipe from image:`, recipe); // Debug log
+      invalidateList();
       return recipe;
     } catch (error) {
       console.error(`Error adding dish from image:`, error);
@@ -283,6 +293,8 @@ export class ApiService {
 
       const savedRecipe: Recipe = await response.json();
       console.log(`Successfully saved edited recipe:`, savedRecipe); // Debug log
+      setCachedRecipe(savedRecipe);
+      patchListFromRecipe(savedRecipe);
       return savedRecipe;
     } catch (error) {
       console.error(`Error saving edited recipe with ID ${dishId}:`, error);
@@ -317,6 +329,7 @@ export class ApiService {
       }
 
       console.log(`Successfully deleted recipe with ID: ${dishId}`); // Debug log
+      removeRecipeEverywhere(dishId);
     } catch (error) {
       console.error(`Error deleting recipe with ID ${dishId}:`, error);
       console.error(`URL attempted: ${buildApiUrl(API_CONFIG.ENDPOINTS.DELETE_RECIPE, dishId)}`);
@@ -493,6 +506,8 @@ export class ApiService {
 
       const recipe: Recipe = await response.json();
       console.log(`Successfully added shared dish:`, recipe);
+      invalidateList();
+      if (recipe.status !== 'processing') setCachedRecipe(recipe);
       return recipe;
     } catch (error) {
       console.error(`Error adding shared dish with ID ${dishId}:`, error);
